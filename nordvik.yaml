@@ -163,10 +163,6 @@ Resources:
             Principal: '*'
             Action: 'elasticfilesystem:Client*'
             Condition: {Bool: {'aws:SecureTransport': 'false'}}
-          - Effect: Deny
-            Principal: '*'
-            Action: 'elasticfilesystem:Client*'
-            Condition: {'Null': {'aws:PrincipalArn': 'true'}}
   MountA:
     Type: AWS::EFS::MountTarget
     Properties: {FileSystemId: !Ref Files, SubnetId: !Ref DataA, SecurityGroups: [!Ref FileGroup]}
@@ -224,6 +220,9 @@ Resources:
               - Effect: Allow
                 Action: cloudformation:SignalResource
                 Resource: !Ref AWS::StackId
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt ErrorLog.Arn
   SeedProfile:
     Type: AWS::IAM::InstanceProfile
     Properties: {Roles: [!Ref SeedRole]}
@@ -307,7 +306,7 @@ Resources:
       Priority: 20
       Conditions: [{Field: path-pattern, Values: ['/wp-admin*', '/wp-login.php', '/xmlrpc.php']}]
       Actions: [{Type: fixed-response, FixedResponseConfig: {StatusCode: '403', ContentType: text/plain}}]
-  Seed:
+  SeedServer:
     Type: AWS::EC2::Instance
     DependsOn: [InternetRoute, RoutePublicA, MountA, MountB, DataAclA, DataAclB, AclNfs, AclSql, AclReply, BackupPolicy]
     CreationPolicy: {ResourceSignal: {Count: 1, Timeout: PT18M}}
@@ -335,6 +334,7 @@ Resources:
             WP_VERSION='${WordPressVersion}'
             EMAIL='${AlarmEmail}'
             BUCKET='${Backups}'
+            BOOT_LOG='${ErrorLog}'
             # @COMMON@
             # @SEED@
           - PortalUrl: !If [Tls, !Sub 'https://${PortalName}', !Sub 'http://${Alb.DNSName}']
@@ -361,7 +361,7 @@ Resources:
             # @WEB@
   Fleet:
     Type: AWS::AutoScaling::AutoScalingGroup
-    DependsOn: [Seed, BlockAdministration]
+    DependsOn: [SeedServer, BlockAdministration]
     Properties:
       VPCZoneIdentifier: [!Ref PublicA, !Ref PublicB]
       LaunchTemplate: {LaunchTemplateId: !Ref Launch, Version: !GetAtt Launch.LatestVersionNumber}
@@ -403,14 +403,10 @@ Resources:
               - Effect: Allow
                 Action: ssm:StartSession
                 Resource:
-                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${Seed}'
+                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${SeedServer}'
                   - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/SSM-SessionManagerRunShell'
                 Condition: {IpAddress: {'aws:SourceIp': !Ref AdminCidr}}
               - {Effect: Allow, Action: cloudformation:DescribeStacks, Resource: !Ref 'AWS::StackId'}
-              - Effect: Allow
-                Action: secretsmanager:GetSecretValue
-                Resource: !Ref PortalSecret
-                Condition: {IpAddress: {'aws:SourceIp': !Ref AdminCidr}}
   ConsultantRole:
     Type: AWS::IAM::Role
     Properties:
@@ -470,7 +466,7 @@ Outputs:
   Fleet: {Value: !Ref Fleet}
   DatabaseId: {Value: !Ref Database}
   BackupBucket: {Value: !Ref Backups}
-  SeedInstance: {Value: !Ref Seed}
+  SeedInstance: {Value: !Ref SeedServer}
   Alerts: {Value: !Ref AlertTopic}
   HttpAlarm: {Value: !Ref HttpAlarm}
   OperatorRole: {Value: !GetAtt OperatorRole.Arn}

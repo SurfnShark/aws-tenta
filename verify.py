@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import time
 import urllib.error
+from urllib.parse import urlsplit
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -15,6 +16,9 @@ parser = argparse.ArgumentParser(description="Kontrollera en driftsatt Nordvik t
 parser.add_argument("--region", default="eu-north-1")
 parser.add_argument("--stack", default="nordvik-tenta")
 parser.add_argument("--probe", action="store_true", help="Utlös HTTP larmet i den egna testmiljön.")
+parser.add_argument("--lab-ca", type=Path, help="Betrodd PEM fil för labbmiljöns HTTPS certifikat.")
+parser.add_argument("--admin-access", choices=("allowed", "blocked"),
+                    help="Utfall för WordPress inloggningsväg från denna klient.")
 args = parser.parse_args()
 
 
@@ -32,6 +36,19 @@ def require(condition, message):
 
 
 def page(url):
+    if args.lab_ca:
+        target = urlsplit(url)
+        require(target.scheme == "https" and target.hostname, "Labbcertifikatet kräver en HTTPS adress.")
+        address = f"{target.hostname}:443:{output['AlbDns']}:443"
+        with tempfile.TemporaryDirectory() as temporary:
+            body = Path(temporary) / "response"
+            response = subprocess.run(
+                ["curl", "--silent", "--show-error", "--noproxy", "*", "--max-time", "10",
+                 "--cacert", str(args.lab_ca), "--connect-to", address,
+                 "--output", str(body), "--write-out", "%{http_code}", url],
+                check=True, capture_output=True, encoding="utf-8",
+            )
+            return int(response.stdout), body.read_bytes()
     try:
         with urllib.request.urlopen(url, timeout=7) as response:
             return response.status, response.read()
@@ -63,6 +80,9 @@ status, content = page(url)
 require(status == 200 and b"Nordvik Fastigheter" in content, "Nordviks portal svarade inte.")
 if not url.startswith("https://"):
     require(page(url + "/wp-login.php")[0] == 403, "Inloggning blockerades inte över HTTP.")
+if args.admin_access:
+    expected = 200 if args.admin_access == "allowed" else 403
+    require(page(url + "/wp-login.php")[0] == expected, "Administrativ åtkomst gav fel statuskod.")
 db = aws("rds", "describe-db-instances", "--db-instance-identifier", output["DatabaseId"])["DBInstances"][0]
 require(not db["PubliclyAccessible"] and db["StorageEncrypted"], "Databasen ska vara privat och krypterad.")
 require(db["BackupRetentionPeriod"] >= 1, "RDS saknar automatisk backup.")

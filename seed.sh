@@ -8,19 +8,34 @@ signal_result() {
         exit "$result"
     status=FAILURE
     if [[ $result == 0 ]]; then status=SUCCESS; fi
+    if [[ $result != 0 ]]; then
+        message="Nordvik startfel. Steg $stage. Kod $result. Rad $error_line."
+        printf '%s\n' "$message" > /dev/console
+        aws --region "$REGION" logs create-log-stream --log-group-name "$BOOT_LOG" \
+            --log-stream-name "$identity-seed" >/dev/null 2>&1 || true
+        aws --region "$REGION" logs put-log-events --log-group-name "$BOOT_LOG" \
+            --log-stream-name "$identity-seed" \
+            --log-events "timestamp=$(date +%s%3N),message=$message" >/dev/null 2>&1 || true
+    fi
     aws --region "$REGION" cloudformation signal-resource --stack-name "$STACK" \
-        --logical-resource-id Seed --unique-id "$identity" --status "$status" || true
+        --logical-resource-id SeedServer --unique-id "$identity" --status "$status" || true
     exit "$result"
 }
 work=''
+stage=boot
+error_line=okand
+set -E
+trap 'error_line=$LINENO' ERR
 trap 'signal_result "$?"' EXIT
 install_runtime
+stage=databaspaket
 dnf -q install -y mariadb105 php8.3-zip
 umask 077
 work=$(mktemp -d)
 read_secret() {
     aws --region "$REGION" secretsmanager get-secret-value --secret-id "$1" --query SecretString --output text
 }
+stage=hemligheter
 master=$(read_secret "$MASTER_SECRET" | python3 -c 'import json,sys; print(json.load(sys.stdin)["password"])')
 application=$(read_secret "$APP_SECRET" | python3 -c 'import json,sys; print(json.load(sys.stdin)["password"])')
 administrator=$(read_secret "$ADMIN_SECRET" | python3 -c 'import json,sys; print(json.load(sys.stdin)["password"])')
@@ -37,6 +52,7 @@ ssl-ca=/etc/nordvik/rds-ca.pem
 ssl-verify-server-cert
 EOF
 unset master escaped_master
+stage=mariadb
 for attempt in {1..20}; do
     if mariadb --defaults-extra-file="$work/admin.cnf" --connect-timeout=5 -Nse 'SELECT 1' >/dev/null; then break; fi
     sleep 6
@@ -49,6 +65,7 @@ SQL
 rm "$work/admin.cnf"
 
 cd /var/www/html
+stage=wordpressfiler
 chmod 755 .
 if [[ ! -f wp-includes/version.php ]]; then
     curl --retry 5 -fsSLo "$work/wordpress.tar.gz" "https://wordpress.org/wordpress-$WP_VERSION.tar.gz"
@@ -81,6 +98,7 @@ PHP
 install -m 640 -o root -g apache "$work/wp-config.php" .wp-config.new
 mv .wp-config.new wp-config.php
 curl --retry 5 -fsSLo "$work/wp" https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar
+stage=wordpressinstallation
 php "$work/wp" --allow-root core verify-checksums --version="$WP_VERSION"
 if ! php "$work/wp" --allow-root core is-installed; then
     php "$work/wp" --allow-root core install --url="$SITE_URL" --title='Nordvik Fastigheter' \
@@ -146,5 +164,6 @@ Persistent=true
 WantedBy=timers.target
 UNIT
 systemctl daemon-reload
+stage=backup
 systemctl enable --now nordvik-backup.timer
 systemctl start nordvik-backup.service

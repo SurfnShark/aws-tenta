@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory)] [string] $Configuration,
     [string] $StackName = 'nordvik-tenta',
-    [string] $Region = 'eu-north-1'
+    [string] $Region = 'eu-north-1',
+    [switch] $PreserveFailedResources
 )
 
 $ErrorActionPreference = 'Stop'
@@ -50,8 +51,10 @@ if ($LASTEXITCODE -eq 0) {
     }
 }
 $common = @('--region', $Region, 'cloudformation', 'deploy', '--stack-name', $StackName,
-    '--template-file', $template, '--capabilities', 'CAPABILITY_IAM',
-    '--no-fail-on-empty-changeset', '--parameter-overrides')
+    '--template-file', $template, '--capabilities', 'CAPABILITY_IAM', '--no-fail-on-empty-changeset')
+if ($PreserveFailedResources) { $common += '--disable-rollback' }
+$common += @(
+    '--parameter-overrides')
 Invoke-Aws @common @parameters "EnableScaling=$tracking"
 $outputs = Invoke-Aws --region $Region cloudformation describe-stacks --stack-name $StackName `
     --query 'Stacks[0].Outputs' --output json | ConvertFrom-Json

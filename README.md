@@ -30,6 +30,8 @@ Deployskriptet kontrollerar att Free plan är aktiv. En separat instans skapar W
 
 För HTTPS behöver `PortalName` och `CertificateArn` matcha ett verifierat domännamn och certifikat i samma region. Peka DNS namnet till lastbalanseraren innan HTTPS flödet testas. Parametern för zonredundant RDS finns i mallen. Deployskriptet använder en databaszon på Free plan.
 
+Med ett separat labbcertifikat kan verifieringen använda `python verify.py --lab-ca LABBCERTIFIKAT.pem --admin-access allowed`. Den ansluter till lastbalanseraren med portalens värdnamn och verifierar certifikatet. Labbdomänen behöver då ingen publik DNS post.
+
 ## IAM
 
 IT drift får läsa stackstatus, öppna en Session Manager session till förberedelseinstansen och läsa portalens administratörshemlighet från tillåten IP. Konsultrollen kan läsa den egna stacken och panelens definition. Den kan inte skriva resurser eller läsa backup och hemligheter. Befintliga identiteter måste själva vara behöriga att anta respektive roll.
@@ -58,4 +60,12 @@ Ta bort labbstacken när arbetet är klart. CloudFormation behåller backupens b
 
 ## Kontrollstatus
 
-CloudFormation mallen har granskats lokalt för Stockholm. Startskripten, parameterkopplingarna och de centrala säkerhetsvillkoren kontrolleras lokalt. Verklig driftsättning, lastprov, larmleverans, återställning och test med separata identiteter måste dokumenteras innan G och VG kan verifieras.
+CloudFormation byggde testmiljön från tomt läge i Stockholm. Ett paketfel i första körningen rättades i startskriptet. Den korrigerade körningen återanvände de resurser som redan hade skapats. WordPress svarade över HTTPS med ett uttryckligen betrott labbcertifikat. Administration fungerade från labbadressen och gav HTTP 403 från förberedelseinstansen.
+
+IT drift och konsultrollen antogs separat. Konsulten kunde läsa panelens definition och nekades åtkomst till portalens hemlighet. IAM Policy Simulator visade att de prövade skrivåtgärderna nekades.
+
+Backupen i S3 klarade kontroll av checksumma och gick att återställa i ett separat databasschema. En delad fil på EFS lästes från flera webbinstanser. Lastpolicyn skalade från två till tre friska mål. Vid ett kontrollerat instansbyte lyckades alla 169 kontroller av startsidan.
+
+CloudWatch tog emot CPU, minne, rotdisk och båda typerna av Apacheloggar. Sex HTTP 503 gav ett larm som gick från OK till ALARM och tillbaka till OK. CloudWatch körde larmåtgärden. SNS väntade fortfarande på epostbekräftelse och epostleveransen kunde inte verifieras.
+
+Kontrollen gäller FAQ:n och de dokumenterade labbantagandena. Det fullständiga verksamhetsunderlaget behöver jämföras med designen. Den publika länken på rapportens första sida återstår till separat publicering.
