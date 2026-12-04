@@ -1,0 +1,748 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Nordvik Fastigheter training portal and operations
+Parameters:
+  AdminCidr: {Type: String, AllowedPattern: '(\d{1,3}\.){3}\d{1,3}/\d{1,2}'}
+  AlarmEmail: {Type: String, AllowedPattern: '[a-zA-Z0-9._+%-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}'}
+  BucketName: {Type: String, AllowedPattern: 'nordvik-backup-[a-z0-9-]{3,47}-[0-9]{2}'}
+  OperatorPrincipal: {Type: String, AllowedPattern: 'arn:aws:iam::[0-9]{12}:(role|user)/[a-zA-Z0-9_+=,.@/-]+'}
+  ConsultantPrincipal: {Type: String, AllowedPattern: 'arn:aws:iam::[0-9]{12}:(role|user)/[a-zA-Z0-9_+=,.@/-]+'}
+  WordPressVersion: {Type: String, AllowedPattern: '[0-9]+\.[0-9]+(\.[0-9]+)?'}
+  CertificateArn: {Type: String, Default: ''}
+  PortalName: {Type: String, Default: '', AllowedPattern: '([a-zA-Z0-9-]+\.)+[a-zA-Z0-9-]+|'}
+  BackupDays: {Type: Number, Default: 14, MinValue: 1, MaxValue: 365}
+  DbBackupDays: {Type: Number, Default: 1, MinValue: 1, MaxValue: 35}
+  DbMultiAz: {Type: String, Default: 'false', AllowedValues: ['true', 'false']}
+  MaxWeb: {Type: Number, Default: 3, MinValue: 3, MaxValue: 8}
+  EnableScaling: {Type: String, Default: 'false', AllowedValues: ['true', 'false']}
+  EnableProbe: {Type: String, Default: 'false', AllowedValues: ['true', 'false']}
+  Ami:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+Conditions:
+  Tls: !Not [!Equals [!Ref CertificateArn, '']]
+  UseMultiAz: !Equals [!Ref DbMultiAz, 'true']
+  TrackRequests: !Equals [!Ref EnableScaling, 'true']
+
+Resources:
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.62.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: nordvik-vpc}]
+  Gateway: {Type: 'AWS::EC2::InternetGateway'}
+  AttachGateway:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: {VpcId: !Ref Vpc, InternetGatewayId: !Ref Gateway}
+  PublicA:
+    Type: AWS::EC2::Subnet
+    Properties: {VpcId: !Ref Vpc, CidrBlock: 10.62.10.0/24, AvailabilityZone: !Select [0, !GetAZs '']}
+  PublicB:
+    Type: AWS::EC2::Subnet
+    Properties: {VpcId: !Ref Vpc, CidrBlock: 10.62.20.0/24, AvailabilityZone: !Select [1, !GetAZs '']}
+  DataA:
+    Type: AWS::EC2::Subnet
+    Properties: {VpcId: !Ref Vpc, CidrBlock: 10.62.30.0/24, AvailabilityZone: !Select [0, !GetAZs '']}
+  DataB:
+    Type: AWS::EC2::Subnet
+    Properties: {VpcId: !Ref Vpc, CidrBlock: 10.62.40.0/24, AvailabilityZone: !Select [1, !GetAZs '']}
+  PublicRoutes:
+    Type: AWS::EC2::RouteTable
+    Properties: {VpcId: !Ref Vpc}
+  InternetRoute:
+    Type: AWS::EC2::Route
+    DependsOn: AttachGateway
+    Properties: {RouteTableId: !Ref PublicRoutes, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref Gateway}
+  DataRoutes:
+    Type: AWS::EC2::RouteTable
+    Properties: {VpcId: !Ref Vpc}
+  RoutePublicA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {RouteTableId: !Ref PublicRoutes, SubnetId: !Ref PublicA}
+  RoutePublicB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {RouteTableId: !Ref PublicRoutes, SubnetId: !Ref PublicB}
+  RouteDataA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {RouteTableId: !Ref DataRoutes, SubnetId: !Ref DataA}
+  RouteDataB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {RouteTableId: !Ref DataRoutes, SubnetId: !Ref DataB}
+  DataAcl:
+    Type: AWS::EC2::NetworkAcl
+    Properties: {VpcId: !Ref Vpc}
+  DataAclA:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties: {NetworkAclId: !Ref DataAcl, SubnetId: !Ref DataA}
+  DataAclB:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties: {NetworkAclId: !Ref DataAcl, SubnetId: !Ref DataB}
+  AclSql:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: {NetworkAclId: !Ref DataAcl, RuleNumber: 100, Protocol: 6, RuleAction: allow, CidrBlock: 10.62.0.0/16, PortRange: {From: 3306, To: 3306}}
+  AclNfs:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: {NetworkAclId: !Ref DataAcl, RuleNumber: 110, Protocol: 6, RuleAction: allow, CidrBlock: 10.62.0.0/16, PortRange: {From: 2049, To: 2049}}
+  AclReply:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: {NetworkAclId: !Ref DataAcl, RuleNumber: 100, Protocol: 6, RuleAction: allow, Egress: true, CidrBlock: 10.62.0.0/16, PortRange: {From: 1024, To: 65535}}
+  AlbGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Public HTTP and HTTPS entry
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0}
+        - !If [Tls, {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0}, !Ref 'AWS::NoValue']
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 10.62.10.0/24}
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 10.62.20.0/24}
+  WebGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: WordPress behind the ALB
+      VpcId: !Ref Vpc
+      SecurityGroupIngress: [{IpProtocol: tcp, FromPort: 80, ToPort: 80, SourceSecurityGroupId: !Ref AlbGroup}]
+      SecurityGroupEgress: [{IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0}]
+  ClientGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Connections needed by the seed and web instances
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 2049, ToPort: 2049, CidrIp: 10.62.0.0/16}
+        - {IpProtocol: tcp, FromPort: 3306, ToPort: 3306, CidrIp: 10.62.0.0/16}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0}
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0}
+  DbGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: MariaDB from designated clients
+      VpcId: !Ref Vpc
+      SecurityGroupIngress: [{IpProtocol: tcp, FromPort: 3306, ToPort: 3306, SourceSecurityGroupId: !Ref ClientGroup}]
+  FileGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: EFS from designated clients
+      VpcId: !Ref Vpc
+      SecurityGroupIngress: [{IpProtocol: tcp, FromPort: 2049, ToPort: 2049, SourceSecurityGroupId: !Ref ClientGroup}]
+  DbSubnets:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties: {DBSubnetGroupDescription: Nordvik private subnets, SubnetIds: [!Ref DataA, !Ref DataB]}
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      Engine: mariadb
+      DBInstanceClass: db.t4g.micro
+      DBName: nordvik
+      MasterUsername: nordvikadmin
+      ManageMasterUserPassword: true
+      DBSubnetGroupName: !Ref DbSubnets
+      VPCSecurityGroups: [!Ref DbGroup]
+      PubliclyAccessible: false
+      StorageEncrypted: true
+      StorageType: gp3
+      AllocatedStorage: '20'
+      BackupRetentionPeriod: !Ref DbBackupDays
+      MultiAZ: !If [UseMultiAz, true, false]
+      Tags: [{Key: Name, Value: nordvik-db}]
+  Files:
+    Type: AWS::EFS::FileSystem
+    Properties:
+      Encrypted: true
+      PerformanceMode: generalPurpose
+      ThroughputMode: bursting
+      BackupPolicy: {Status: DISABLED}
+      FileSystemPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Deny
+            Principal: '*'
+            Action: 'elasticfilesystem:Client*'
+            Condition: {Bool: {'aws:SecureTransport': 'false'}}
+          - Effect: Deny
+            Principal: '*'
+            Action: 'elasticfilesystem:Client*'
+            Condition: {'Null': {'aws:PrincipalArn': 'true'}}
+  MountA:
+    Type: AWS::EFS::MountTarget
+    Properties: {FileSystemId: !Ref Files, SubnetId: !Ref DataA, SecurityGroups: [!Ref FileGroup]}
+  MountB:
+    Type: AWS::EFS::MountTarget
+    Properties: {FileSystemId: !Ref Files, SubnetId: !Ref DataB, SecurityGroups: [!Ref FileGroup]}
+  Backups:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Ref BucketName
+      BucketEncryption: {ServerSideEncryptionConfiguration: [{ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}}]}
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+      LifecycleConfiguration: {Rules: [{Id: Database, Prefix: database/, ExpirationInDays: !Ref BackupDays, Status: Enabled}]}
+  BackupPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref Backups
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource: [!GetAtt Backups.Arn, !Sub '${Backups.Arn}/*']
+            Condition: {Bool: {'aws:SecureTransport': 'false'}}
+  AppSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties: {GenerateSecretString: {SecretStringTemplate: '{}', GenerateStringKey: password, PasswordLength: 40, ExcludePunctuation: true}}
+  PortalSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties: {GenerateSecretString: {SecretStringTemplate: '{}', GenerateStringKey: password, PasswordLength: 40, ExcludePunctuation: true}}
+  SeedRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: 'sts:AssumeRole'}]
+      ManagedPolicyArns: [!Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore']
+      Policies:
+        - PolicyName: InitializeAndBackup
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: 'secretsmanager:GetSecretValue'
+                Resource: [!GetAtt Database.MasterUserSecret.SecretArn, !Ref AppSecret, !Ref PortalSecret]
+              - Effect: Allow
+                Action: [elasticfilesystem:ClientMount, elasticfilesystem:ClientWrite, elasticfilesystem:ClientRootAccess]
+                Resource: !GetAtt Files.Arn
+              - Effect: Allow
+                Action: [s3:PutObject, s3:AbortMultipartUpload]
+                Resource: !Sub '${Backups.Arn}/database/*'
+              - Effect: Allow
+                Action: cloudformation:SignalResource
+                Resource: !Ref AWS::StackId
+  SeedProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: {Roles: [!Ref SeedRole]}
+  WebRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: 'sts:AssumeRole'}]
+      Policies:
+        - PolicyName: ServeAndMonitor
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - {Effect: Allow, Action: [elasticfilesystem:ClientMount, elasticfilesystem:ClientWrite], Resource: !GetAtt Files.Arn}
+              - Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: '*'
+                Condition: {StringEquals: {'cloudwatch:namespace': !Sub 'Nordvik/${AWS::StackName}'}}
+              - {Effect: Allow, Action: [logs:DescribeLogGroups, ec2:DescribeTags], Resource: '*'}
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:DescribeLogStreams, logs:PutLogEvents]
+                Resource:
+                  - !GetAtt AccessLog.Arn
+                  - !GetAtt ErrorLog.Arn
+  WebProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: {Roles: [!Ref WebRole]}
+  Alb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    DependsOn: [InternetRoute, RoutePublicA, RoutePublicB]
+    Properties: {Type: application, Scheme: internet-facing, Subnets: [!Ref PublicA, !Ref PublicB], SecurityGroups: [!Ref AlbGroup], Tags: [{Key: Name, Value: nordvik-alb}]}
+  Targets:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref Vpc
+      Port: 80
+      Protocol: HTTP
+      TargetType: instance
+      HealthCheckPath: /healthz.php
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      Matcher: {HttpCode: '200'}
+      TargetGroupAttributes: [{Key: deregistration_delay.timeout_seconds, Value: '30'}]
+  Http:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Alb
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - !If
+          - Tls
+          - {Type: redirect, RedirectConfig: {Protocol: HTTPS, Port: '443', StatusCode: HTTP_301}}
+          - {Type: forward, TargetGroupArn: !Ref Targets}
+  Https:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: Tls
+    Properties:
+      LoadBalancerArn: !Ref Alb
+      Port: 443
+      Protocol: HTTPS
+      Certificates: [{CertificateArn: !Ref CertificateArn}]
+      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      DefaultActions: [{Type: forward, TargetGroupArn: !Ref Targets}]
+  AllowOffice:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Condition: Tls
+    Properties:
+      ListenerArn: !Ref Https
+      Priority: 10
+      Conditions:
+        - {Field: path-pattern, Values: ['/wp-admin*', '/wp-login.php']}
+        - {Field: source-ip, SourceIpConfig: {Values: [!Ref AdminCidr]}}
+      Actions: [{Type: forward, TargetGroupArn: !Ref Targets}]
+  BlockAdministration:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !If [Tls, !Ref Https, !Ref Http]
+      Priority: 20
+      Conditions: [{Field: path-pattern, Values: ['/wp-admin*', '/wp-login.php', '/xmlrpc.php']}]
+      Actions: [{Type: fixed-response, FixedResponseConfig: {StatusCode: '403', ContentType: text/plain}}]
+  Seed:
+    Type: AWS::EC2::Instance
+    DependsOn: [InternetRoute, RoutePublicA, MountA, MountB, DataAclA, DataAclB, AclNfs, AclSql, AclReply, BackupPolicy]
+    CreationPolicy: {ResourceSignal: {Count: 1, Timeout: PT18M}}
+    Properties:
+      ImageId: !Ref Ami
+      InstanceType: t3.micro
+      IamInstanceProfile: !Ref SeedProfile
+      CreditSpecification: {CPUCredits: standard}
+      MetadataOptions: {HttpTokens: required}
+      NetworkInterfaces: [{DeviceIndex: '0', AssociatePublicIpAddress: true, SubnetId: !Ref PublicA, GroupSet: [!Ref ClientGroup]}]
+      BlockDeviceMappings: [{DeviceName: /dev/xvda, Ebs: {Encrypted: true, VolumeType: gp3, VolumeSize: 8, DeleteOnTermination: true}}]
+      Tags: [{Key: Name, Value: nordvik-seed}]
+      UserData:
+        Fn::Base64: !Sub
+          - |
+            #!/bin/bash
+            FILES='${Files}'
+            REGION='${AWS::Region}'
+            STACK='${AWS::StackName}'
+            DB_HOST='${Database.Endpoint.Address}'
+            MASTER_SECRET='${Database.MasterUserSecret.SecretArn}'
+            APP_SECRET='${AppSecret}'
+            ADMIN_SECRET='${PortalSecret}'
+            SITE_URL='${PortalUrl}'
+            WP_VERSION='${WordPressVersion}'
+            EMAIL='${AlarmEmail}'
+            BUCKET='${Backups}'
+            set -euo pipefail
+
+            install_runtime() {
+                dnf -q install -y httpd php8.3 php8.3-fpm php8.3-mysqlnd \
+                    php8.3-mbstring php8.3-gd php8.3-xml amazon-efs-utils curl
+                install -d -m 755 /var/www/html /etc/nordvik
+                curl --retry 5 -fsSLo /etc/nordvik/rds-ca.pem \
+                    https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem
+                cat /etc/pki/tls/certs/ca-bundle.crt /etc/nordvik/rds-ca.pem > /etc/nordvik/php-ca.pem
+                chmod 644 /etc/nordvik/php-ca.pem
+                printf '%s\n' 'openssl.cafile=/etc/nordvik/php-ca.pem' > /etc/php.d/99-nordvik-rds.ini
+                grep -q '^fs-.* /var/www/html efs ' /etc/fstab ||
+                    printf '%s:/ /var/www/html efs _netdev,tls,iam,noresvport 0 0\n' "$FILES" >> /etc/fstab
+                for attempt in {1..20}; do
+                    if mountpoint -q /var/www/html || timeout 25 mount /var/www/html; then break; fi
+                    sleep 6
+                done
+                mountpoint -q /var/www/html
+            }
+            signal_result() {
+                result=$1
+                trap - EXIT
+                if [[ -n $work ]]; then rm -rf -- "$work"; fi
+                token=$(curl -fsSX PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60') ||
+                    exit "$result"
+                identity=$(curl -fsS -H "X-aws-ec2-metadata-token: $token" http://169.254.169.254/latest/meta-data/instance-id) ||
+                    exit "$result"
+                status=FAILURE
+                if [[ $result == 0 ]]; then status=SUCCESS; fi
+                aws --region "$REGION" cloudformation signal-resource --stack-name "$STACK" \
+                    --logical-resource-id Seed --unique-id "$identity" --status "$status" || true
+                exit "$result"
+            }
+            work=''
+            trap 'signal_result "$?"' EXIT
+            install_runtime
+            dnf -q install -y mariadb105 php8.3-zip
+            umask 077
+            work=$(mktemp -d)
+            read_secret() {
+                aws --region "$REGION" secretsmanager get-secret-value --secret-id "$1" --query SecretString --output text
+            }
+            master=$(read_secret "$MASTER_SECRET" | python3 -c 'import json,sys; print(json.load(sys.stdin)["password"])')
+            application=$(read_secret "$APP_SECRET" | python3 -c 'import json,sys; print(json.load(sys.stdin)["password"])')
+            administrator=$(read_secret "$ADMIN_SECRET" | python3 -c 'import json,sys; print(json.load(sys.stdin)["password"])')
+            [[ $application =~ ^[a-zA-Z0-9]{40}$ && $administrator =~ ^[a-zA-Z0-9]{40}$ ]]
+            escaped_master=$(printf '%s' "$master" | python3 -c \
+                'import sys; print(sys.stdin.read().replace(chr(92), chr(92)*2).replace(chr(34), chr(92)+chr(34)))')
+
+            cat > "$work/admin.cnf" <<EOF
+            [client]
+            host=$DB_HOST
+            user=nordvikadmin
+            password="$escaped_master"
+            ssl-ca=/etc/nordvik/rds-ca.pem
+            ssl-verify-server-cert
+            EOF
+            unset master escaped_master
+            for attempt in {1..20}; do
+                if mariadb --defaults-extra-file="$work/admin.cnf" --connect-timeout=5 -Nse 'SELECT 1' >/dev/null; then break; fi
+                sleep 6
+            done
+            mariadb --defaults-extra-file="$work/admin.cnf" <<SQL
+            CREATE USER IF NOT EXISTS 'nordvikapp'@'10.62.%' IDENTIFIED BY '$application' REQUIRE SSL;
+            ALTER USER 'nordvikapp'@'10.62.%' IDENTIFIED BY '$application' REQUIRE SSL;
+            GRANT ALL PRIVILEGES ON nordvik.* TO 'nordvikapp'@'10.62.%';
+            SQL
+            rm "$work/admin.cnf"
+
+            cd /var/www/html
+            chmod 755 .
+            if [[ ! -f wp-includes/version.php ]]; then
+                curl --retry 5 -fsSLo "$work/wordpress.tar.gz" "https://wordpress.org/wordpress-$WP_VERSION.tar.gz"
+                tar -xzf "$work/wordpress.tar.gz" -C "$work"
+                cp -a "$work/wordpress/." .
+                chmod -R a+rX /var/www/html
+            fi
+            install -d -o apache -g apache -m 755 wp-content/uploads
+            cat > "$work/wp-config.php" <<PHP
+            <?php
+            define('DB_NAME', 'nordvik');
+            define('DB_USER', 'nordvikapp');
+            define('DB_PASSWORD', '$application');
+            define('DB_HOST', '$DB_HOST');
+            define('DB_CHARSET', 'utf8mb4');
+            define('DB_COLLATE', '');
+            define('MYSQL_CLIENT_FLAGS', MYSQLI_CLIENT_SSL);
+            define('DISALLOW_FILE_MODS', true);
+            if (isset(\$_SERVER['HTTP_X_FORWARDED_PROTO']) && \$_SERVER['HTTP_X_FORWARDED_PROTO'] === 'https') {
+                \$_SERVER['HTTPS'] = 'on';
+            }
+            PHP
+            for key in AUTH_KEY SECURE_AUTH_KEY LOGGED_IN_KEY NONCE_KEY AUTH_SALT SECURE_AUTH_SALT LOGGED_IN_SALT NONCE_SALT; do
+                printf "define('%s', '%s');\n" "$key" "$(openssl rand -hex 32)" >> "$work/wp-config.php"
+            done
+            cat >> "$work/wp-config.php" <<'PHP'
+            $table_prefix = 'wp_';
+            require_once __DIR__ . '/wp-settings.php';
+            PHP
+            install -m 640 -o root -g apache "$work/wp-config.php" .wp-config.new
+            mv .wp-config.new wp-config.php
+            curl --retry 5 -fsSLo "$work/wp" https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar
+            php "$work/wp" --allow-root core verify-checksums --version="$WP_VERSION"
+            if ! php "$work/wp" --allow-root core is-installed; then
+                php "$work/wp" --allow-root core install --url="$SITE_URL" --title='Nordvik Fastigheter' \
+                    --admin_user=nordvikadmin --admin_email="$EMAIL" --skip-email --admin_password="$administrator"
+            fi
+            unset administrator
+            cat > healthz.php <<'PHP'
+            <?php
+            define('SHORTINIT', true);
+            require __DIR__ . '/wp-load.php';
+            if ((int) $wpdb->get_var('SELECT 1') !== 1) {
+                http_response_code(503);
+                exit;
+            }
+            header('Content-Type: text/plain');
+            echo "ok\n";
+            PHP
+            chmod 644 healthz.php
+
+            cat > /etc/nordvik/backup.cnf <<EOF
+            [client]
+            host=$DB_HOST
+            user=nordvikapp
+            password="$application"
+            ssl-ca=/etc/nordvik/rds-ca.pem
+            ssl-verify-server-cert
+            EOF
+            unset application
+            cat > /etc/nordvik/backup.env <<EOF
+            BUCKET=$BUCKET
+            REGION=$REGION
+            EOF
+            cat > /usr/local/sbin/nordvik-backup <<'BACKUP'
+            #!/bin/bash
+            set -euo pipefail
+            umask 077
+            source /etc/nordvik/backup.env
+            dump=$(mktemp)
+            trap 'rm -f -- "$dump"' EXIT
+            mariadb-dump --defaults-extra-file=/etc/nordvik/backup.cnf \
+                --single-transaction --quick --no-tablespaces nordvik | gzip > "$dump"
+            gzip -t "$dump"
+            checksum=$(sha256sum "$dump" | cut -d ' ' -f1)
+            key="database/nordvik-$(date -u +%Y%m%dT%H%M%SZ).sql.gz"
+            aws --region "$REGION" s3 cp "$dump" "s3://$BUCKET/$key" \
+                --only-show-errors --metadata "sha256=$checksum" --content-type application/gzip
+            BACKUP
+            chmod 750 /usr/local/sbin/nordvik-backup
+            cat > /etc/systemd/system/nordvik-backup.service <<'UNIT'
+            [Unit]
+            Description=Nordvik database backup
+            [Service]
+            Type=oneshot
+            ExecStart=/usr/local/sbin/nordvik-backup
+            UNIT
+            cat > /etc/systemd/system/nordvik-backup.timer <<'UNIT'
+            [Unit]
+            Description=Daily Nordvik database backup
+            [Timer]
+            OnCalendar=*-*-* 02:15:00 UTC
+            Persistent=true
+            [Install]
+            WantedBy=timers.target
+            UNIT
+            systemctl daemon-reload
+            systemctl enable --now nordvik-backup.timer
+            systemctl start nordvik-backup.service
+          - PortalUrl: !If [Tls, !Sub 'https://${PortalName}', !Sub 'http://${Alb.DNSName}']
+  Launch:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref Ami
+        InstanceType: t3.micro
+        IamInstanceProfile: {Name: !Ref WebProfile}
+        CreditSpecification: {CpuCredits: standard}
+        MetadataOptions: {HttpTokens: required}
+        NetworkInterfaces: [{DeviceIndex: 0, AssociatePublicIpAddress: true, Groups: [!Ref WebGroup, !Ref ClientGroup]}]
+        BlockDeviceMappings: [{DeviceName: /dev/xvda, Ebs: {Encrypted: true, VolumeType: gp3, VolumeSize: 8, DeleteOnTermination: true}}]
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            FILES='${Files}'
+            NAMESPACE='Nordvik/${AWS::StackName}'
+            ACCESS_LOG='${AccessLog}'
+            ERROR_LOG='${ErrorLog}'
+            PROBE='${EnableProbe}'
+            set -euo pipefail
+
+            install_runtime() {
+                dnf -q install -y httpd php8.3 php8.3-fpm php8.3-mysqlnd \
+                    php8.3-mbstring php8.3-gd php8.3-xml amazon-efs-utils curl
+                install -d -m 755 /var/www/html /etc/nordvik
+                curl --retry 5 -fsSLo /etc/nordvik/rds-ca.pem \
+                    https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem
+                cat /etc/pki/tls/certs/ca-bundle.crt /etc/nordvik/rds-ca.pem > /etc/nordvik/php-ca.pem
+                chmod 644 /etc/nordvik/php-ca.pem
+                printf '%s\n' 'openssl.cafile=/etc/nordvik/php-ca.pem' > /etc/php.d/99-nordvik-rds.ini
+                grep -q '^fs-.* /var/www/html efs ' /etc/fstab ||
+                    printf '%s:/ /var/www/html efs _netdev,tls,iam,noresvport 0 0\n' "$FILES" >> /etc/fstab
+                for attempt in {1..20}; do
+                    if mountpoint -q /var/www/html || timeout 25 mount /var/www/html; then break; fi
+                    sleep 6
+                done
+                mountpoint -q /var/www/html
+            }
+            install_runtime
+            dnf -q install -y amazon-cloudwatch-agent
+            cat > /etc/httpd/conf.d/nordvik.conf <<'APACHE'
+            <Directory /var/www/html>
+                Options -Indexes
+                AllowOverride None
+            </Directory>
+            <FilesMatch "^\.?wp-config">
+                Require all denied
+            </FilesMatch>
+            LogFormat "%t %>s %m %U %D" nordvik
+            CustomLog /var/log/httpd/nordvik_access.log nordvik
+            APACHE
+            if [[ $PROBE == true ]]; then
+                printf '%s\n' 'RedirectMatch 503 ^/__nordvik_probe$' >> /etc/httpd/conf.d/nordvik.conf
+            fi
+            install -d /etc/systemd/system/httpd.service.d
+            printf '%s\n' '[Unit]' 'RequiresMountsFor=/var/www/html' > /etc/systemd/system/httpd.service.d/efs.conf
+            systemctl daemon-reload
+            httpd -t
+            systemctl enable --now php-fpm httpd
+            config=/opt/aws/amazon-cloudwatch-agent/etc/nordvik.json
+            cat > "$config" <<JSON
+            {
+              "agent": {"metrics_collection_interval": 60},
+              "metrics": {
+                "namespace": "$NAMESPACE",
+                "append_dimensions": {"InstanceId": "@CW@{aws:InstanceId}", "AutoScalingGroupName": "@CW@{aws:AutoScalingGroupName}"},
+                "aggregation_dimensions": [["AutoScalingGroupName"]],
+                "metrics_collected": {
+                  "cpu": {"totalcpu": true, "measurement": ["usage_active"]},
+                  "mem": {"measurement": ["mem_used_percent"]},
+                  "disk": {"resources": ["/"], "measurement": ["used_percent"]}
+                }
+              },
+              "logs": {"logs_collected": {"files": {"collect_list": [
+                {"file_path": "/var/log/httpd/nordvik_access.log", "log_group_name": "$ACCESS_LOG", "log_stream_name": "{instance_id}"},
+                {"file_path": "/var/log/httpd/error_log", "log_group_name": "$ERROR_LOG", "log_stream_name": "{instance_id}"}
+              ]}}}
+            }
+            JSON
+            sed -i 's/@CW@/$/g' "$config"
+            /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -c "file:$config" -s
+  Fleet:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn: [Seed, BlockAdministration]
+    Properties:
+      VPCZoneIdentifier: [!Ref PublicA, !Ref PublicB]
+      LaunchTemplate: {LaunchTemplateId: !Ref Launch, Version: !GetAtt Launch.LatestVersionNumber}
+      MinSize: '2'
+      MaxSize: !Ref MaxWeb
+      DefaultInstanceWarmup: 60
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 300
+      TargetGroupARNs: [!Ref Targets]
+      Tags: [{Key: Name, Value: nordvik-web, PropagateAtLaunch: true}]
+    UpdatePolicy: {AutoScalingRollingUpdate: {MaxBatchSize: 1, MinInstancesInService: 1, PauseTime: PT5M, WaitOnResourceSignals: false}}
+  RequestScaling:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Condition: TrackRequests
+    DependsOn: [Http, BlockAdministration]
+    Properties:
+      AutoScalingGroupName: !Ref Fleet
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        TargetValue: 100
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ALBRequestCountPerTarget
+          ResourceLabel: !Join ['/', [!GetAtt Alb.LoadBalancerFullName, !GetAtt Targets.TargetGroupFullName]]
+  OperatorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {AWS: !Ref OperatorPrincipal}, Action: 'sts:AssumeRole', Condition: {IpAddress: {'aws:SourceIp': !Ref AdminCidr}}}]
+      Policies:
+        - PolicyName: OperateNordvik
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref PortalSecret
+                Condition: {IpAddress: {'aws:SourceIp': !Ref AdminCidr}}
+              - Effect: Allow
+                Action: ssm:StartSession
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${Seed}'
+                  - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/SSM-SessionManagerRunShell'
+                Condition: {IpAddress: {'aws:SourceIp': !Ref AdminCidr}}
+              - {Effect: Allow, Action: cloudformation:DescribeStacks, Resource: !Ref 'AWS::StackId'}
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref PortalSecret
+                Condition: {IpAddress: {'aws:SourceIp': !Ref AdminCidr}}
+  ConsultantRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {AWS: !Ref ConsultantPrincipal}, Action: 'sts:AssumeRole'}]
+      Policies:
+        - PolicyName: ViewNordvik
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - {Effect: Allow, Action: cloudformation:DescribeStacks, Resource: !Ref 'AWS::StackId'}
+              - {Effect: Allow, Action: cloudwatch:GetDashboard, Resource: !Sub 'arn:${AWS::Partition}:cloudwatch::${AWS::AccountId}:dashboard/nordvik-${AWS::StackName}'}
+  AccessLog:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub '/nordvik/${AWS::StackName}/access', RetentionInDays: 7}
+  ErrorLog:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub '/nordvik/${AWS::StackName}/error', RetentionInDays: 7}
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties: {Subscription: [{Protocol: email, Endpoint: !Ref AlarmEmail}]}
+  Errors:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref AccessLog
+      FilterPattern: '[ts, status = 5*, method, path, duration]'
+      MetricTransformations: [{MetricNamespace: !Sub 'Nordvik/${AWS::StackName}', MetricName: Http5xx, MetricValue: '1', DefaultValue: 0}]
+  HttpAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      Namespace: !Sub 'Nordvik/${AWS::StackName}'
+      MetricName: Http5xx
+      Period: 60
+      Statistic: Sum
+      EvaluationPeriods: 1
+      Threshold: 3
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+  CpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      Namespace: !Sub 'Nordvik/${AWS::StackName}'
+      MetricName: cpu_usage_active
+      Dimensions: [{Name: AutoScalingGroupName, Value: !Ref Fleet}]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+  MemoryAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      Namespace: !Sub 'Nordvik/${AWS::StackName}'
+      MetricName: mem_used_percent
+      Dimensions: [{Name: AutoScalingGroupName, Value: !Ref Fleet}]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+  DiskAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      Namespace: !Sub 'Nordvik/${AWS::StackName}'
+      MetricName: disk_used_percent
+      Dimensions: [{Name: AutoScalingGroupName, Value: !Ref Fleet}]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: 75
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub 'nordvik-${AWS::StackName}'
+      DashboardBody: !Sub |
+        {"widgets":[{"type":"metric","x":0,"y":0,"width":12,"height":6,"properties":{
+         "title":"Nordvik webbgrupp","region":"${AWS::Region}","period":60,"view":"timeSeries","stat":"Maximum",
+         "metrics":[["Nordvik/${AWS::StackName}","cpu_usage_active","AutoScalingGroupName","${Fleet}"],
+         [".","mem_used_percent",".","."],[".","disk_used_percent",".","."]]}},
+         {"type":"metric","x":12,"y":0,"width":12,"height":6,"properties":{"title":"Serverfel",
+         "region":"${AWS::Region}","period":60,"stat":"Sum","metrics":[["Nordvik/${AWS::StackName}","Http5xx"]]}}]}
+Outputs:
+  PortalUrl: {Value: !If [Tls, !Sub 'https://${PortalName}', !Sub 'http://${Alb.DNSName}']}
+  AlbDns: {Value: !GetAtt Alb.DNSName}
+  TargetGroupArn: {Value: !Ref Targets}
+  Fleet: {Value: !Ref Fleet}
+  DatabaseId: {Value: !Ref Database}
+  BackupBucket: {Value: !Ref Backups}
+  SeedInstance: {Value: !Ref Seed}
+  Alerts: {Value: !Ref AlertTopic}
+  HttpAlarm: {Value: !Ref HttpAlarm}
+  OperatorRole: {Value: !GetAtt OperatorRole.Arn}
+  ConsultantRole: {Value: !GetAtt ConsultantRole.Arn}
+  Namespace: {Value: !Sub 'Nordvik/${AWS::StackName}'}
+  AccessLog: {Value: !Ref AccessLog}
+  ErrorLog: {Value: !Ref ErrorLog}

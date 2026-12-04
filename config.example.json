@@ -1,0 +1,15 @@
+{
+  "AdminCidr": "ANGE_DIN_PUBLIKA_IPV4/32",
+  "AlarmEmail": "ANGE_DIN_EPOST",
+  "BucketName": "nordvik-backup-anvandare-01",
+  "OperatorPrincipal": "ANGE_IAM_ARN_FOR_IT_DRIFT",
+  "ConsultantPrincipal": "ANGE_IAM_ARN_FOR_KONSULTEN",
+  "WordPressVersion": "ANGE_EN_VERIFIERAD_WORDPRESSVERSION",
+  "CertificateArn": "",
+  "PortalName": "",
+  "BackupDays": "14",
+  "DbBackupDays": "1",
+  "DbMultiAz": "false",
+  "MaxWeb": "3",
+  "EnableProbe": "false"
+}
