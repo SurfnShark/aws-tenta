@@ -66,6 +66,6 @@ IT drift och konsultrollen antogs separat. Konsulten kunde läsa panelens defini
 
 Backupen i S3 klarade kontroll av checksumma och gick att återställa i ett separat databasschema. En delad fil på EFS lästes från flera webbinstanser. Lastpolicyn skalade från två till tre friska mål. Vid ett kontrollerat instansbyte lyckades alla 169 kontroller av startsidan.
 
-CloudWatch tog emot CPU, minne, rotdisk och båda typerna av Apacheloggar. Sex HTTP 503 gav ett larm som gick från OK till ALARM och tillbaka till OK. CloudWatch körde larmåtgärden. SNS väntade fortfarande på epostbekräftelse och epostleveransen kunde inte verifieras.
+CloudWatch tog emot CPU, minne, rotdisk och båda typerna av Apacheloggar. Sex HTTP 503 gav ett larm som gick från OK till ALARM och tillbaka till OK. Vid ett separat epostprov utlöste ett syntetiskt mätvärde samma typ av larm. CloudWatch körde larmåtgärden och SNS registrerade en levererad avisering till den bekräftade prenumerationen.
 
 Kontrollen gäller FAQ:n och de dokumenterade labbantagandena. Det fullständiga verksamhetsunderlaget behöver jämföras med designen. Den publika länken på rapportens första sida återstår till separat publicering.
