@@ -60,12 +60,16 @@ Ta bort labbstacken när arbetet är klart. CloudFormation behåller backupens b
 
 ## Kontrollstatus
 
-CloudFormation byggde testmiljön från tomt läge i Stockholm. Ett paketfel i första körningen rättades i startskriptet. Den korrigerade körningen återanvände de resurser som redan hade skapats. WordPress svarade över HTTPS med ett uttryckligen betrott labbcertifikat. Administration fungerade från labbadressen och gav HTTP 403 från förberedelseinstansen.
+En driftsättning från tom miljö gick till `CREATE_COMPLETE`. Skalningspolicyn aktiverades med `UPDATE_COMPLETE`. Portalen, den privata databasen, backupen, loggarna och HTTP larmet verifierades i den nya miljön.
+
+WordPress svarade över HTTPS med ett uttryckligen betrott labbcertifikat. Administration fungerade från labbadressen och gav HTTP 403 från förberedelseinstansen.
 
 IT drift och konsultrollen antogs separat. Konsulten kunde läsa panelens definition och nekades åtkomst till portalens hemlighet. IAM Policy Simulator visade att de prövade skrivåtgärderna nekades.
 
 Backupen i S3 klarade kontroll av checksumma och gick att återställa i ett separat databasschema. En delad fil på EFS lästes från flera webbinstanser. Lastpolicyn skalade från två till tre friska mål. Vid ett kontrollerat instansbyte lyckades alla 169 kontroller av startsidan.
 
 CloudWatch tog emot CPU, minne, rotdisk och båda typerna av Apacheloggar. Sex HTTP 503 gav ett larm som gick från OK till ALARM och tillbaka till OK. Vid ett separat epostprov utlöste ett syntetiskt mätvärde samma typ av larm. CloudWatch körde larmåtgärden och SNS registrerade en levererad avisering till den bekräftade prenumerationen.
+
+Parametern `SubscribeAlarmEmail` styr om en ny epostprenumeration skapas vid driftsättning. Den är på som standard. Vid en ren uppsättningskontroll kan den stängas av om epostleveransen redan testats separat.
 
 Kontrollen gäller FAQ:n och de dokumenterade labbantagandena. Det fullständiga verksamhetsunderlaget behöver jämföras med designen. Den publika länken på rapportens första sida återstår till separat publicering.
