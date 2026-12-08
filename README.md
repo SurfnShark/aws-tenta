@@ -72,4 +72,4 @@ CloudWatch tog emot CPU, minne, rotdisk och båda typerna av Apacheloggar. Sex H
 
 Parametern `SubscribeAlarmEmail` styr om en ny epostprenumeration skapas vid driftsättning. Den är på som standard. Vid en ren uppsättningskontroll kan den stängas av om epostleveransen redan testats separat.
 
-Kontrollen gäller FAQ:n och de dokumenterade labbantagandena. Det fullständiga verksamhetsunderlaget behöver jämföras med designen. Den publika länken på rapportens första sida återstår till separat publicering.
+Kontrollen gäller FAQ:n och de dokumenterade labbantagandena. Det fullständiga verksamhetsunderlaget behöver jämföras med designen.
